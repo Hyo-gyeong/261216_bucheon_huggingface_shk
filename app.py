@@ -12,6 +12,7 @@ from PIL import Image, ImageOps
 import ai
 import compose
 import config
+import diary_calendar
 import storage
 
 st.set_page_config(page_title="네컷일기", page_icon="🎨", layout="wide")
@@ -247,31 +248,31 @@ with tab_new:
         elif not go:
             st.info("왼쪽에 일기를 쓰고 '웹툰 만들기'를 누르면 여기에 4컷 만화가 나타나요.")
 
+def render_entry(e):
+    """일기 한 편: 왼쪽 = 4컷 만화(+ 접을 수 있는 첨부 사진), 오른쪽 = 일기."""
+    col_comic, col_diary = st.columns(2, gap="large")
+    with col_comic:
+        if e["webtoon_path"] and Path(e["webtoon_path"]).exists():
+            st.image(e["webtoon_path"], width="stretch")
+        else:
+            st.caption("저장된 만화 이미지를 찾을 수 없어요.")
+        photos = [x for x in storage.parse_photos(e.get("photos")) if Path(x["path"]).exists()]
+        if photos:       # 4컷 만화 아래에 접었다 펼 수 있는 첨부 사진
+            with st.expander(f"📎 첨부한 사진 ({len(photos)}장)", expanded=False):
+                for n, ph in enumerate(photos, 1):
+                    pc1, pc2 = st.columns([2, 1])
+                    pc1.image(ph["path"], caption=ph["label"] or f"사진 {n}", width="stretch")
+                    pc2.download_button("⬇ 다운로드", Path(ph["path"]).read_bytes(),
+                                        file_name=f"{e['day']}_사진{n}.jpg", mime="image/jpeg",
+                                        key=f"dlphoto{e['id']}_{n}")
+    with col_diary:
+        st.markdown(f"**{e['day']}** · 기분 **{e['emotion']}**")
+        st.markdown(f"_{e['summary']}_")
+        st.write(e["text"])
+        if st.button("삭제", key=f"del{e['id']}"):
+            storage.delete_entry(e["id"])
+            st.rerun()
+
+
 with tab_past:
-    entries = storage.list_entries()
-    if not entries:
-        st.write("아직 저장된 일기가 없어요.")
-    for n, e in enumerate(entries):
-        with st.expander(f"{e['day']} · {e['emotion']} · {e['summary']}", expanded=(n == 0)):
-            col_comic, col_diary = st.columns(2, gap="large")      # 왼쪽 = 4컷 만화, 오른쪽 = 일기
-            with col_comic:
-                if e["webtoon_path"] and Path(e["webtoon_path"]).exists():
-                    st.image(e["webtoon_path"], width="stretch")
-                else:
-                    st.caption("저장된 만화 이미지를 찾을 수 없어요.")
-                photos = [x for x in storage.parse_photos(e.get("photos")) if Path(x["path"]).exists()]
-                if photos:       # 4컷 만화 아래에 접었다 펼 수 있는 첨부 사진
-                    with st.expander(f"📎 첨부한 사진 ({len(photos)}장)", expanded=False):
-                        for n, ph in enumerate(photos, 1):
-                            pc1, pc2 = st.columns([2, 1])
-                            pc1.image(ph["path"], caption=ph["label"] or f"사진 {n}", width="stretch")
-                            pc2.download_button("⬇ 다운로드", Path(ph["path"]).read_bytes(),
-                                                file_name=f"{e['day']}_사진{n}.jpg", mime="image/jpeg",
-                                                key=f"dlphoto{e['id']}_{n}")
-            with col_diary:
-                st.markdown(f"**{e['day']}** · 기분 **{e['emotion']}**")
-                st.markdown(f"_{e['summary']}_")
-                st.write(e["text"])
-                if st.button("삭제", key=f"del{e['id']}"):
-                    storage.delete_entry(e["id"])
-                    st.rerun()
+    diary_calendar.render(storage.list_entries(), render_entry)
