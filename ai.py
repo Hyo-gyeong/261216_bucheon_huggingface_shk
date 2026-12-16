@@ -21,10 +21,27 @@ class FatalAIError(AIError):
     """재시도·대체 모델로도 해결되지 않는 오류(토큰·크레딧)."""
 
 
+class QuotaError(AIError):
+    """한도 소진(오래 풀리지 않는 429). 같은 모델로 다시 요청하지 않고 대체 모델로 넘어간다."""
+
+
+def _retry_after(e):
+    """429 응답의 Retry-After 헤더(초). 없거나 읽을 수 없으면 None."""
+    try:
+        return float(e.response.headers.get("retry-after"))
+    except (AttributeError, TypeError, ValueError):
+        return None
+
+
 def _call(fn, label):
-    """일시 오류(429/5xx/네트워크)면 기다렸다 재시도, 토큰·크레딧 문제는 바로 중단."""
-    last = None
+    """오류 종류별 처리:
+    - 401/403 토큰 오류, 402 크레딧 부족: 바로 중단 (FatalAIError)
+    - 429: 곧(MAX_AUTO_WAIT 초 이내) 풀리는 분당 제한이면 그만큼 기다렸다 재시도, 오래 걸리면 한도 소진(QuotaError)
+    - 5xx·네트워크·이상한 응답: 기다렸다 재시도
+    - 400/404/422: 모델 이름·요청 형식 문제 (재시도 없음)"""
+    last, wait = None, None
     for attempt in range(config.MAX_RETRY + 1):
+        wait = None
         try:
             return fn()
         except HfHubHTTPError as e:
@@ -35,6 +52,10 @@ def _call(fn, label):
                 raise FatalAIError("Hugging Face 크레딧이 부족합니다. 결제·크레딧을 확인하세요.") from e
             if status in (400, 404, 422):
                 raise AIError(f"{label}: 모델 이름이나 요청 형식이 맞지 않습니다 (HTTP {status}).") from e
+            if status == 429:                                   # 한도(rate limit) 구분
+                wait = _retry_after(e)
+                if wait is None or wait > config.MAX_AUTO_WAIT:
+                    raise QuotaError(f"{label}: 사용 한도를 모두 썼습니다 (429).") from e
             last = e
         except (requests.RequestException, TimeoutError) as e:
             last = e
@@ -43,7 +64,7 @@ def _call(fn, label):
             print(f"[{label}] 이미지 서버 응답 형식 오류: {type(e).__name__}: {e}", file=sys.stderr)
             last = e
         if attempt < config.MAX_RETRY:
-            time.sleep(config.RETRY_SECONDS * (attempt + 1))
+            time.sleep(max(config.RETRY_SECONDS * (attempt + 1), wait or 0))
     if isinstance(last, (KeyError, IndexError, TypeError, ValueError)):
         raise AIError(f"{label}: 이미지 서버가 올바른 결과를 주지 않았어요 (요청이 거절되었거나 서버 오류). 다시 시도해 주세요.") from last
     raise AIError(f"{label}: 서버가 바쁘거나 한도에 걸렸습니다. 잠시 후 다시 시도해 주세요.") from last
@@ -81,6 +102,7 @@ SYSTEM = """너는 일기를 4컷 웹툰 시나리오로 바꾸는 작가다. �
 5. [추가 사진]이 있으면 사진마다 서로 다른 컷 하나에 배정하고(photo 에 사진 번호), 이야기 순서에 맞는 컷을 고른다.
    사진 컷은 사진 속 음식·장소가 주인공이므로 사람이 나오지 않아도 되며 expression 은 ""로 둔다. 사진이 없는 컷은 photo 를 null 로 둔다.
    모든 컷에 주인공이 나올 필요는 없지만 주인공이 나오는 컷이 최소 1컷은 있어야 한다.
+6. 말투: summary·narration·caption 은 담백하고 따뜻한 일기체로 쓴다(예: "버스를 놓쳐서 터덜터덜 걸었다"). 반말·존댓말을 섞지 않고, 과장된 유행어는 쓰지 않는다.
 짧고 간결하게 쓴다.""" % ", ".join(config.EMOTIONS)
 
 
@@ -120,30 +142,69 @@ def _parse_json(text, n_extra=0):
             "outfit": str(data.get("outfit") or "").strip(), "panels": out}
 
 
+def trim_history(messages):
+    """토큰 절약: 시스템 프롬프트와 첫 질문은 두고 최근 MAX_HISTORY 개 대화만 남긴다.
+    잘려 나가는 오래된 대화는 AI 호출 없이 코드가 한 줄로 요약하고, 지난 답변은 앞부분만 남긴다."""
+    head, rest = messages[:2], messages[2:]
+    dropped, rest = rest[:-config.MAX_HISTORY], rest[-config.MAX_HISTORY:]
+    rest = [dict(m, content=m["content"][:config.OLD_ANSWER_CHARS] + "…")
+            if m["role"] == "assistant" and len(m["content"]) > config.OLD_ANSWER_CHARS else m for m in rest]
+    if dropped:
+        head = head + [{"role": "user", "content": f"(앞선 시도 {len(dropped)}개는 토큰 절약을 위해 생략했다.)"}]
+    return head + rest
+
+
+def _chat(client, model, messages):
+    res = _call(lambda: client.chat.completions.create(
+        model=model, messages=messages, max_tokens=config.MAX_TOKENS, temperature=0.7), "시나리오 생성")
+    return res.choices[0].message.content or ""
+
+
+def _scenario_with(client, model, base_messages, n_extra):
+    """한 모델로 시나리오를 받는다. 형식이 깨지거나 표정이 너무 비슷하면, 이전 답과 지적 사항을 이어 보내 다시 요청한다
+    (대화가 길어지지 않게 trim_history 로 제한). 끝까지 안 되면 표정이 겹친 결과라도 돌려주고, 형식이 깨졌으면 None."""
+    messages, fallback = list(base_messages), None
+    for _ in range(3):
+        text = _chat(client, model, messages)
+        try:
+            data = _parse_json(text, n_extra)
+        except (ValueError, KeyError, TypeError, json.JSONDecodeError):
+            problem = "JSON 형식이 맞지 않아. 설명 없이 JSON 한 개만 다시 출력해줘."
+        else:
+            faces = [p["expression"].lower() for p in data["panels"] if not p["photo"]]
+            if len(set(faces)) >= min(3, len(faces)):
+                return data
+            fallback = data
+            problem = "주인공이 나오는 컷의 표정이 서로 너무 비슷해. 컷마다 뚜렷하게 다른 표정으로 JSON 을 다시 써줘."
+        messages = trim_history(messages + [{"role": "assistant", "content": text},
+                                            {"role": "user", "content": problem}])
+    return fallback
+
+
 def make_scenario(diary_text, extra_labels=()):
-    """일기(+ 음식·장소 사진 설명)를 4컷 시나리오로. extra_labels: 추가 사진마다 사용자가 쓴 짧은 설명."""
+    """일기(+ 음식·장소 사진 설명)를 4컷 시나리오로. extra_labels: 추가 사진마다 사용자가 쓴 짧은 설명.
+    기본 LLM 이 한도 소진·오류로 막히면 LLM_MODEL_FALLBACK 으로 넘어간다."""
     _require_token()
     client = InferenceClient(api_key=config.HF_TOKEN)
     user = diary_text[:config.MAX_DIARY_CHARS]
     if extra_labels:
         user += "\n\n[추가 사진]\n" + "\n".join(f"{i}번: {lb or '(설명 없음, 일기 내용으로 추측)'}"
                                                 for i, lb in enumerate(extra_labels, 1))
-    messages = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": user}]
-    fallback = None
-    for _ in range(3):       # 형식이 깨지거나 표정이 너무 비슷하면 다시 요청
-        res = _call(lambda: client.chat.completions.create(
-            model=config.LLM_MODEL, messages=messages, max_tokens=config.MAX_TOKENS, temperature=0.7),
-            "시나리오 생성")
+    base = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": user}]
+    models = [config.LLM_MODEL] + ([config.LLM_MODEL_FALLBACK] if config.LLM_MODEL_FALLBACK not in ("", config.LLM_MODEL) else [])
+    error = None
+    for model in models:
         try:
-            data = _parse_json(res.choices[0].message.content, len(extra_labels))
-        except (ValueError, KeyError, TypeError, json.JSONDecodeError):
+            data = _scenario_with(client, model, base, len(extra_labels))
+        except FatalAIError:
+            raise
+        except AIError as e:          # 한도 소진·서버 오류 → 대체 모델로
+            error = e
             continue
-        faces = [p["expression"].lower() for p in data["panels"] if not p["photo"]]
-        if len(set(faces)) >= min(3, len(faces)):
+        if data:
             return data
-        fallback = data
-    if fallback:
-        return fallback
+    if error:
+        raise error
     raise AIError("시나리오 형식을 만들지 못했습니다. 일기를 조금 더 자세히 써서 다시 시도해 주세요.")
 
 
@@ -206,7 +267,7 @@ def make_sticker(character, emotion, style, outfit=""):
               "centered, on a plain pure white background with nothing else. No text.")
     try:
         return edit_image(character, prompt)
-    except FatalAIError:
+    except (FatalAIError, QuotaError):
         raise
     except AIError:      # 프롬프트가 길어 거절됐을 수 있으니 짧은 프롬프트로 한 번 더
         simple = (f"Make this character a cute chibi sticker, {look}, centered on a plain white background. "

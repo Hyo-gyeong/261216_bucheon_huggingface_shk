@@ -20,6 +20,7 @@ HF_TOKEN = os.getenv("HF_TOKEN")
 
 # ---- 모델 (수업 예제와 같은 호출 방식. 이름은 .env 로 교체 가능)
 LLM_MODEL = os.getenv("LLM_MODEL", "deepseek-ai/DeepSeek-V3.2")
+LLM_MODEL_FALLBACK = os.getenv("LLM_MODEL_FALLBACK", "meta-llama/Llama-3.3-70B-Instruct")   # 시나리오 LLM 이 한도·오류로 막힐 때 대신 쓸 모델
 EDIT_MODEL = os.getenv("EDIT_MODEL", "Qwen/Qwen-Image-Edit-2511")   # 사진 → 캐릭터, 컷, 스티커
 EDIT_MODEL_FALLBACK = os.getenv("EDIT_MODEL_FALLBACK", "black-forest-labs/FLUX.2-dev")                      # 위 모델이 막힐 때 대신 쓸 모델(선택)
 EDIT_PROVIDER = os.getenv("EDIT_PROVIDER", "fal-ai")                            # 이미지 편집을 돌리는 제공자
@@ -27,10 +28,13 @@ EDIT_PROVIDER = os.getenv("EDIT_PROVIDER", "fal-ai")                            
 # ---- 토큰·요청 절약
 MAX_TOKENS = int(os.getenv("MAX_TOKENS", "1500"))   # 시나리오 JSON 1회 출력 상한
 MAX_EXTRA_PHOTOS = 3                                 # 음식·장소 사진 최대 장수 (주인공이 나오는 컷이 1컷은 남도록)
+MAX_HISTORY = 2                                      # 시나리오 재시도 때 첫 질문 뒤에 남길 최근 대화 수 (넘으면 오래된 것은 한 줄 요약)
+OLD_ANSWER_CHARS = 600                               # 지난 답변을 다시 보낼 때 남기는 글자 수
 MAX_DIARY_CHARS = 1500                               # 일기가 너무 길면 앞부분만 사용
 MAX_WORKERS = int(os.getenv("MAX_WORKERS", "3"))     # 컷 이미지 동시 요청 수 (한도 오류가 나면 1~2로)
 MAX_RETRY = 2
 RETRY_SECONDS = 3
+MAX_AUTO_WAIT = 30        # 429 인데 이 초 이하로 풀리면(분당 제한) 기다렸다 재시도, 더 오래 걸리면 한도 소진으로 보고 대체 모델로 넘어감
 
 # ---- 사진 검사
 MAX_PHOTO_MB = 10
